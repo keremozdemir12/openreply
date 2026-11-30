@@ -82,20 +82,80 @@ const FOLLOW_RECHECK_TOTAL_MS = FOLLOW_RECHECK_DELAYS_MS.reduce(
   0
 );
 
-// Tap probe schedule: frequent at first (people tap within seconds or
-// minutes), then sparse, then hourly for late tappers: a tap opens its own
-// 24-hour window, so someone who taps on day two or three is still reachable.
+// Tap probe schedule. Meta allows this app about 200 calls an hour (#4), and
+// comment polling and real DMs need their share, so first-day probes split a
+// fixed hourly budget (one Meta call per probe) across everyone still waiting:
+// with few people waiting each is probed every minute, with many less often,
+// never rarer than every 15 minutes. Late tappers (day two and three) get one
+// probe an hour: a tap opens its own 24-hour window, so they are still
+// reachable. After a rate-limit error every probe waits the maximum for a
+// while, so probes never crowd out comment DMs.
 // Set FOLLOW_TAP_PROBE=0 to disable (e.g. once Advanced Access delivers
 // postback webhooks).
 const TAP_PROBE_ENABLED = process.env.FOLLOW_TAP_PROBE !== "0";
 const TAP_PROBE_MAX_AGE_MS = 72 * 60 * 60 * 1000;
+const TAP_PROBE_RECENT_MS = 24 * 60 * 60 * 1000;
+const TAP_PROBE_CALLS_PER_HOUR = Number(process.env.TAP_PROBE_CALLS_PER_HOUR) || 90;
+const TAP_PROBE_MIN_DELAY_MS = 60 * 1000;
+const TAP_PROBE_MAX_DELAY_MS = 15 * 60 * 1000;
+const TAP_PROBE_LATE_DELAY_MS = 60 * 60 * 1000;
+const TAP_PROBE_THROTTLE_KEY = "tapprobe:throttled";
+const TAP_PROBE_THROTTLE_SECONDS = 30 * 60;
 
-function nextTapProbeDelay(elapsedMs: number): number | null {
-  if (elapsedMs < 10 * 60 * 1000) return 30 * 1000;
-  if (elapsedMs < 60 * 60 * 1000) return 2 * 60 * 1000;
-  if (elapsedMs < 24 * 60 * 60 * 1000) return 15 * 60 * 1000;
-  if (elapsedMs < TAP_PROBE_MAX_AGE_MS) return 60 * 60 * 1000;
-  return null;
+export function nextTapProbeDelay(
+  elapsedMs: number,
+  recentWaiting: number,
+  throttled: boolean
+): number | null {
+  if (elapsedMs >= TAP_PROBE_MAX_AGE_MS) return null;
+  if (elapsedMs >= TAP_PROBE_RECENT_MS) return TAP_PROBE_LATE_DELAY_MS;
+  if (throttled) return TAP_PROBE_MAX_DELAY_MS;
+  const share =
+    (60 * 60 * 1000 * Math.max(1, recentWaiting)) / TAP_PROBE_CALLS_PER_HOUR;
+  return Math.min(
+    TAP_PROBE_MAX_DELAY_MS,
+    Math.max(TAP_PROBE_MIN_DELAY_MS, Math.round(share))
+  );
+}
+
+// How many people are in a first-day probe chain. Cached for a minute: every
+// probe reschedules itself, and listing the queue each time would be wasteful.
+let recentWaitingCache: { count: number; at: number } | null = null;
+
+async function countRecentProbeChains(): Promise<number> {
+  if (recentWaitingCache && Date.now() - recentWaitingCache.at < 60_000) {
+    return recentWaitingCache.count;
+  }
+  const since = Date.now() - TAP_PROBE_RECENT_MS;
+  const jobs = await getDMQueue().getJobs(["delayed", "waiting", "active"]);
+  const chains = new Set(
+    jobs
+      .filter((job) => job?.data && "probe" in job.data && job.data.probe)
+      .map((job) => job.data as ProcessPostbackJob)
+      .filter((data) => (data.probeStartedAt ?? 0) > since)
+      .map((data) => `${data.payload}|${data.userId}`)
+  );
+  recentWaitingCache = { count: chains.size, at: Date.now() };
+  return chains.size;
+}
+
+async function isTapProbeThrottled(): Promise<boolean> {
+  try {
+    return (await getRedisConnection().exists(TAP_PROBE_THROTTLE_KEY)) === 1;
+  } catch {
+    return false;
+  }
+}
+
+async function throttleTapProbes(): Promise<void> {
+  try {
+    await getRedisConnection().set(
+      TAP_PROBE_THROTTLE_KEY,
+      "1",
+      "EX",
+      TAP_PROBE_THROTTLE_SECONDS
+    );
+  } catch {}
 }
 
 /**
@@ -182,7 +242,15 @@ export async function scheduleTapProbe(
   if (!TAP_PROBE_ENABLED) return;
   const startedAt = data.probeStartedAt ?? Date.now();
   const attempt = data.probeAttempt ?? 0;
-  const delay = nextTapProbeDelay(Date.now() - startedAt);
+  const elapsedMs = Date.now() - startedAt;
+  if (elapsedMs >= TAP_PROBE_MAX_AGE_MS) return;
+  const delay = nextTapProbeDelay(
+    elapsedMs,
+    elapsedMs < TAP_PROBE_RECENT_MS
+      ? await countRecentProbeChains().catch(() => 1)
+      : 0,
+    await isTapProbeThrottled()
+  );
   if (delay === null) return;
   await getDMQueue().add(
     POSTBACK_JOB_NAME,
@@ -1128,18 +1196,10 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   // be bypassable by just reading the DM and waiting. On a tap, following or
   // unverifiable (null) falls through and delivers the link — fail-open so a
   // real follower is never trapped.
-  if (probe && automation.requireFollow) {
-    // A probe cannot tell a tap from no tap until the send itself succeeds,
-    // so only a confirmed non-follower waits for the next probe.
-    const follows = await getUserFollowStatus({
-      context: accessToken,
-      recipientId: userId,
-    });
-    if (follows === false) {
-      await scheduleTapProbe(job.data);
-      return;
-    }
-  } else if ((isFollowCheck || fallback) && automation.requireFollow) {
+  // A probe skips the follow lookup: it cannot tell a tap from no tap until
+  // the send itself succeeds, the lookup came back unverifiable (null) on every
+  // probe, and each one cost a Meta call out of the shared hourly limit.
+  if (!probe && (isFollowCheck || fallback) && automation.requireFollow) {
     const follows = await getUserFollowStatus({
       context: accessToken,
       recipientId: userId,
@@ -1352,6 +1412,7 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
     // the case that does work: the user replied by typing instead of tapping.
     // A probe's closed window means "not tapped yet": try again later.
     if (probe && !isDeliveryUnconfirmed(error)) {
+      if (originalError instanceof RateLimitError) await throttleTapProbes();
       await scheduleTapProbe(job.data);
       return;
     }
@@ -1795,6 +1856,7 @@ export function createDMWorker(): Worker<DmQueueJob> {
   });
 
   worker.on("failed", (job, err) => {
+    if (err instanceof RateLimitError) void throttleTapProbes();
     console.error(
       `[DM Worker] Job ${job?.id} failed (attempt ${job?.attemptsMade}):`,
       err.message

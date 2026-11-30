@@ -14,6 +14,7 @@ const {
   mockReserveDMSlot,
   mockReleaseDMSlot,
   mockQueueAdd,
+  mockQueueGetJobs,
   mockReserveWorkspaceDMSend,
   mockReleaseWorkspaceDMReservation,
 } = vi.hoisted(() => ({
@@ -51,6 +52,7 @@ const {
   mockReserveDMSlot: vi.fn(),
   mockReleaseDMSlot: vi.fn(),
   mockQueueAdd: vi.fn(),
+  mockQueueGetJobs: vi.fn(async () => []),
   mockReserveWorkspaceDMSend: vi.fn(),
   mockReleaseWorkspaceDMReservation: vi.fn(),
 }));
@@ -114,6 +116,7 @@ vi.mock("@/lib/ops/worker-health", () => ({
 vi.mock("@/lib/queue/client", () => ({
   getDMQueue: () => ({
     add: mockQueueAdd,
+    getJobs: mockQueueGetJobs,
   }),
   getRedisConnection: vi.fn(),
   POSTBACK_JOB_NAME: "process-postback",
@@ -862,7 +865,7 @@ describe("DM Worker — Full Pipeline", () => {
         probe: true,
         probeAttempt: 1,
       }),
-      expect.objectContaining({ delay: 30_000 })
+      expect.objectContaining({ delay: 60_000 })
     );
   });
 
@@ -893,11 +896,60 @@ describe("DM Worker — Full Pipeline", () => {
     ).resolves.toBeUndefined();
 
     expect(mockPrisma.dmLog.upsert).not.toHaveBeenCalled();
+    expect(mockGetUserFollowStatus).not.toHaveBeenCalled();
     expect(mockQueueAdd).toHaveBeenCalledWith(
       "process-postback",
       expect.objectContaining({ probe: true, probeAttempt: 2 }),
-      expect.objectContaining({ delay: 30_000 })
+      expect.objectContaining({ delay: 60_000 })
     );
+  });
+
+  it("should slow every tap probe down after a rate-limit error", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([]);
+    mockPrisma.automation.findFirst.mockResolvedValue({
+      ...mockAutomation,
+      requireFollow: true,
+      trackedLinks: [],
+    });
+    const mockRedisSet = vi.fn(async () => "OK");
+    vi.mocked(getRedisConnection).mockReturnValue({
+      set: mockRedisSet,
+      exists: vi.fn(async () => 1),
+    } as never);
+    mockSendDirectMessage.mockRejectedValue(
+      new RateLimitError("Application request limit reached", undefined, undefined, 4)
+    );
+
+    const processor = getProcessor();
+    await processor(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "followcheck:auto_789",
+        probe: true,
+        probeAttempt: 1,
+        probeStartedAt: Date.now(),
+      })
+    );
+
+    vi.mocked(getRedisConnection).mockReset();
+    expect(mockRedisSet).toHaveBeenCalledWith("tapprobe:throttled", "1", "EX", 1800);
+    expect(mockQueueAdd).toHaveBeenCalledWith(
+      "process-postback",
+      expect.objectContaining({ probe: true, probeAttempt: 2 }),
+      expect.objectContaining({ delay: 15 * 60_000 })
+    );
+  });
+
+  it("should spread first-day probes over the hourly call budget", async () => {
+    const { nextTapProbeDelay } = await import("@/lib/queue/dm-worker");
+    const hour = 60 * 60_000;
+    expect(nextTapProbeDelay(5 * 60_000, 1, false)).toBe(60_000);
+    expect(nextTapProbeDelay(hour, 15, false)).toBe(10 * 60_000);
+    expect(nextTapProbeDelay(hour, 200, false)).toBe(15 * 60_000);
+    expect(nextTapProbeDelay(hour, 1, true)).toBe(15 * 60_000);
+    expect(nextTapProbeDelay(30 * hour, 1, false)).toBe(hour);
+    expect(nextTapProbeDelay(73 * hour, 1, false)).toBeNull();
   });
 
   it("should deliver the link from a tap probe once the window is open", async () => {
