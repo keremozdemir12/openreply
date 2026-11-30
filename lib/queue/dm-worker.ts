@@ -101,7 +101,7 @@ function nextTapProbeDelay(elapsedMs: number): number | null {
 /**
  * On boot, start probes for follow prompts sent in the last 24 hours that have
  * no reveal yet (prompts sent before probing existed, or by a worker that went
- * down). The fixed "seed" job id keeps a restart from doubling a chain.
+ * down). People whose chain is still queued are skipped.
  */
 export async function seedTapProbes(): Promise<number> {
   if (!TAP_PROBE_ENABLED) return 0;
@@ -131,8 +131,22 @@ export async function seedTapProbes(): Promise<number> {
       instagramAccount: { select: { instagramId: true } },
     },
   });
+  // A chain that survived the restart is still queued; seeding beside it would
+  // double the probes (and the Meta calls) for that person on every deploy.
+  // The "seed" job id alone does not prevent that once the seed job has aged
+  // out of the retained completed jobs.
+  const queued = await getDMQueue().getJobs(["delayed", "waiting", "active"]);
+  const chained = new Set(
+    queued
+      .filter((job) => job?.data && "probe" in job.data && job.data.probe)
+      .map((job) => {
+        const data = job.data as ProcessPostbackJob;
+        return `${data.payload}|${data.userId}`;
+      })
+  );
   let seeded = 0;
   for (const prompt of prompts) {
+    if (chained.has(`followcheck:${prompt.automationId}|${prompt.commenterId}`)) continue;
     const revealed = await prisma.dmLog.findUnique({
       where: {
         automationId_commentId: {
