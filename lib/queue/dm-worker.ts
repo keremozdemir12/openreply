@@ -82,10 +82,9 @@ const FOLLOW_RECHECK_TOTAL_MS = FOLLOW_RECHECK_DELAYS_MS.reduce(
   0
 );
 
-// Tap probe schedule: every minute for the first day so a tap is answered
-// within about a minute, then every 10 minutes for late tappers: a tap opens
-// its own 24-hour window, so someone who taps on day two or three is still
-// reachable.
+// Tap probe schedule: frequent at first (people tap within seconds or
+// minutes), then sparse, then hourly for late tappers: a tap opens its own
+// 24-hour window, so someone who taps on day two or three is still reachable.
 // Set FOLLOW_TAP_PROBE=0 to disable (e.g. once Advanced Access delivers
 // postback webhooks).
 const TAP_PROBE_ENABLED = process.env.FOLLOW_TAP_PROBE !== "0";
@@ -93,8 +92,9 @@ const TAP_PROBE_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 
 function nextTapProbeDelay(elapsedMs: number): number | null {
   if (elapsedMs < 10 * 60 * 1000) return 30 * 1000;
-  if (elapsedMs < 24 * 60 * 60 * 1000) return 60 * 1000;
-  if (elapsedMs < TAP_PROBE_MAX_AGE_MS) return 10 * 60 * 1000;
+  if (elapsedMs < 60 * 60 * 1000) return 2 * 60 * 1000;
+  if (elapsedMs < 24 * 60 * 60 * 1000) return 15 * 60 * 1000;
+  if (elapsedMs < TAP_PROBE_MAX_AGE_MS) return 60 * 60 * 1000;
   return null;
 }
 
