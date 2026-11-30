@@ -84,11 +84,13 @@ const FOLLOW_RECHECK_TOTAL_MS = FOLLOW_RECHECK_DELAYS_MS.reduce(
 
 // Tap probe schedule. Meta allows this app about 200 calls an hour (#4), and
 // comment polling and real DMs need their share, so first-day probes split a
-// fixed hourly budget (one Meta call per probe) across everyone still waiting:
-// with few people waiting each is probed every minute, with many less often,
-// never rarer than every 15 minutes. Late tappers (day two and three) get one
-// probe an hour: a tap opens its own 24-hour window, so they are still
-// reachable. After a rate-limit error every probe waits the maximum for a
+// fixed hourly budget (one Meta call per probe). Most taps come within minutes
+// of the follow prompt, so people prompted in the last 30 minutes get first
+// claim on up to 60 calls an hour (each probed every minute, or every few
+// minutes when several are fresh); everyone else on day one shares what is
+// left, never rarer than every 30 minutes. Late tappers (day two and three)
+// get one probe an hour: a tap opens its own 24-hour window, so they are still
+// reachable. After a rate-limit error every probe waits 15 minutes for a
 // while, so probes never crowd out comment DMs.
 // Set FOLLOW_TAP_PROBE=0 to disable (e.g. once Advanced Access delivers
 // postback webhooks).
@@ -96,22 +98,41 @@ const TAP_PROBE_ENABLED = process.env.FOLLOW_TAP_PROBE !== "0";
 const TAP_PROBE_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 const TAP_PROBE_RECENT_MS = 24 * 60 * 60 * 1000;
 const TAP_PROBE_CALLS_PER_HOUR = Number(process.env.TAP_PROBE_CALLS_PER_HOUR) || 90;
+const TAP_PROBE_FRESH_MS = 30 * 60 * 1000;
+const TAP_PROBE_FRESH_CALLS_PER_HOUR = 60;
 const TAP_PROBE_MIN_DELAY_MS = 60 * 1000;
-const TAP_PROBE_MAX_DELAY_MS = 15 * 60 * 1000;
+const TAP_PROBE_FRESH_MAX_DELAY_MS = 5 * 60 * 1000;
+const TAP_PROBE_MAX_DELAY_MS = 30 * 60 * 1000;
+const TAP_PROBE_THROTTLED_DELAY_MS = 15 * 60 * 1000;
 const TAP_PROBE_LATE_DELAY_MS = 60 * 60 * 1000;
 const TAP_PROBE_THROTTLE_KEY = "tapprobe:throttled";
 const TAP_PROBE_THROTTLE_SECONDS = 30 * 60;
 
+export type ProbeChainCounts = { fresh: number; settled: number };
+
 export function nextTapProbeDelay(
   elapsedMs: number,
-  recentWaiting: number,
+  waiting: ProbeChainCounts,
   throttled: boolean
 ): number | null {
   if (elapsedMs >= TAP_PROBE_MAX_AGE_MS) return null;
   if (elapsedMs >= TAP_PROBE_RECENT_MS) return TAP_PROBE_LATE_DELAY_MS;
-  if (throttled) return TAP_PROBE_MAX_DELAY_MS;
-  const share =
-    (60 * 60 * 1000 * Math.max(1, recentWaiting)) / TAP_PROBE_CALLS_PER_HOUR;
+  if (throttled) return TAP_PROBE_THROTTLED_DELAY_MS;
+  const hour = 60 * 60 * 1000;
+  const freshCalls = Math.min(
+    TAP_PROBE_FRESH_CALLS_PER_HOUR,
+    waiting.fresh * (hour / TAP_PROBE_MIN_DELAY_MS)
+  );
+  if (elapsedMs < TAP_PROBE_FRESH_MS) {
+    const share =
+      (hour * Math.max(1, waiting.fresh)) / TAP_PROBE_FRESH_CALLS_PER_HOUR;
+    return Math.min(
+      TAP_PROBE_FRESH_MAX_DELAY_MS,
+      Math.max(TAP_PROBE_MIN_DELAY_MS, Math.round(share))
+    );
+  }
+  const budget = Math.max(1, TAP_PROBE_CALLS_PER_HOUR - freshCalls);
+  const share = (hour * Math.max(1, waiting.settled)) / budget;
   return Math.min(
     TAP_PROBE_MAX_DELAY_MS,
     Math.max(TAP_PROBE_MIN_DELAY_MS, Math.round(share))
@@ -120,23 +141,28 @@ export function nextTapProbeDelay(
 
 // How many people are in a first-day probe chain. Cached for a minute: every
 // probe reschedules itself, and listing the queue each time would be wasteful.
-let recentWaitingCache: { count: number; at: number } | null = null;
+let recentWaitingCache: { counts: ProbeChainCounts; at: number } | null = null;
 
-async function countRecentProbeChains(): Promise<number> {
+async function countRecentProbeChains(): Promise<ProbeChainCounts> {
   if (recentWaitingCache && Date.now() - recentWaitingCache.at < 60_000) {
-    return recentWaitingCache.count;
+    return recentWaitingCache.counts;
   }
   const since = Date.now() - TAP_PROBE_RECENT_MS;
+  const freshSince = Date.now() - TAP_PROBE_FRESH_MS;
   const jobs = await getDMQueue().getJobs(["delayed", "waiting", "active"]);
-  const chains = new Set(
-    jobs
-      .filter((job) => job?.data && "probe" in job.data && job.data.probe)
-      .map((job) => job.data as ProcessPostbackJob)
-      .filter((data) => (data.probeStartedAt ?? 0) > since)
-      .map((data) => `${data.payload}|${data.userId}`)
-  );
-  recentWaitingCache = { count: chains.size, at: Date.now() };
-  return chains.size;
+  const fresh = new Set<string>();
+  const settled = new Set<string>();
+  for (const job of jobs) {
+    if (!job?.data || !("probe" in job.data) || !job.data.probe) continue;
+    const data = job.data as ProcessPostbackJob;
+    const startedAt = data.probeStartedAt ?? 0;
+    if (startedAt <= since) continue;
+    const key = `${data.payload}|${data.userId}`;
+    (startedAt > freshSince ? fresh : settled).add(key);
+  }
+  const counts = { fresh: fresh.size, settled: settled.size };
+  recentWaitingCache = { counts, at: Date.now() };
+  return counts;
 }
 
 async function isTapProbeThrottled(): Promise<boolean> {
@@ -247,8 +273,8 @@ export async function scheduleTapProbe(
   const delay = nextTapProbeDelay(
     elapsedMs,
     elapsedMs < TAP_PROBE_RECENT_MS
-      ? await countRecentProbeChains().catch(() => 1)
-      : 0,
+      ? await countRecentProbeChains().catch(() => ({ fresh: 1, settled: 1 }))
+      : { fresh: 0, settled: 0 },
     await isTapProbeThrottled()
   );
   if (delay === null) return;

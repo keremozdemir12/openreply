@@ -944,12 +944,18 @@ describe("DM Worker — Full Pipeline", () => {
   it("should spread first-day probes over the hourly call budget", async () => {
     const { nextTapProbeDelay } = await import("@/lib/queue/dm-worker");
     const hour = 60 * 60_000;
-    expect(nextTapProbeDelay(5 * 60_000, 1, false)).toBe(60_000);
-    expect(nextTapProbeDelay(hour, 15, false)).toBe(10 * 60_000);
-    expect(nextTapProbeDelay(hour, 200, false)).toBe(15 * 60_000);
-    expect(nextTapProbeDelay(hour, 1, true)).toBe(15 * 60_000);
-    expect(nextTapProbeDelay(30 * hour, 1, false)).toBe(hour);
-    expect(nextTapProbeDelay(73 * hour, 1, false)).toBeNull();
+    const min = 60_000;
+    // Fresh (first 30 minutes): first claim on 60 calls an hour.
+    expect(nextTapProbeDelay(5 * min, { fresh: 1, settled: 14 }, false)).toBe(min);
+    expect(nextTapProbeDelay(5 * min, { fresh: 2, settled: 14 }, false)).toBe(2 * min);
+    expect(nextTapProbeDelay(5 * min, { fresh: 20, settled: 0 }, false)).toBe(5 * min);
+    // Settled: share what fresh chains leave of the 90-call budget.
+    expect(nextTapProbeDelay(hour, { fresh: 0, settled: 15 }, false)).toBe(10 * min);
+    expect(nextTapProbeDelay(hour, { fresh: 1, settled: 14 }, false)).toBe(28 * min);
+    expect(nextTapProbeDelay(hour, { fresh: 0, settled: 200 }, false)).toBe(30 * min);
+    expect(nextTapProbeDelay(hour, { fresh: 0, settled: 1 }, true)).toBe(15 * min);
+    expect(nextTapProbeDelay(30 * hour, { fresh: 0, settled: 1 }, false)).toBe(hour);
+    expect(nextTapProbeDelay(73 * hour, { fresh: 0, settled: 1 }, false)).toBeNull();
   });
 
   it("should deliver the link from a tap probe once the window is open", async () => {
