@@ -112,6 +112,28 @@ describe("Instagram provider boundary", () => {
     expect(result[0].replies?.data?.[0].from?.id).toBe("ig");
     expect(fetchMock.mock.calls[1][0]).toContain("cursor=next");
   });
+  it("retries a busy post's comment page smaller when Meta asks for less data", async () => {
+    respond(
+      {
+        error: {
+          code: 1,
+          message: "Please reduce the amount of data you're asking for, then retry your request",
+        },
+      },
+      500
+    );
+    respond({
+      data: [{ id: "c", text: "skill", timestamp: new Date().toISOString(), from: { id: "p" } }],
+    });
+    const result = await getRecentMediaComments({
+      context: { provider: "META", accessToken: "meta", instagramId: "ig1" },
+      mediaId: "post",
+      sinceMs: 0,
+    });
+    expect(result.map((c) => c.id)).toEqual(["c"]);
+    expect(fetchMock.mock.calls[0][0]).toContain("limit=50");
+    expect(fetchMock.mock.calls[1][0]).toContain("limit=10");
+  });
   it("keeps unavailable follower status unknown", async () => {
     respond({ isFollower: null, unavailableReason: "consent_required" });
     expect(

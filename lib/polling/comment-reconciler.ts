@@ -41,14 +41,14 @@ import {
 } from "@/lib/instagram/provider";
 import { matchKeywords } from "@/lib/utils/keyword-matcher";
 
-// Only consider comments from the last few days — older ones are outside
+// Only consider comments from the last 7 days — older ones are outside
 // Instagram's private-reply window anyway, so a DM to them would just fail.
-const LOOKBACK_HOURS = Number(process.env.COMMENT_POLL_LOOKBACK_HOURS ?? 72);
+const LOOKBACK_HOURS = Number(process.env.COMMENT_POLL_LOOKBACK_HOURS ?? 168);
 // Hard cap on how many new comments a single campaign can enqueue per sweep, so
 // a viral post drains gradually instead of bursting into the comment API.
 const MAX_NEW_PER_SWEEP = Number(process.env.COMMENT_POLL_MAX_PER_SWEEP ?? 30);
 // For "any post" campaigns, how many recent posts to scan.
-const RECENT_MEDIA_LIMIT = 10;
+const RECENT_MEDIA_LIMIT = 30;
 
 interface SweepStat {
   campaign: string;
@@ -96,12 +96,16 @@ export async function reconcileComments(): Promise<void> {
 
   const sinceMs = Date.now() - LOOKBACK_HOURS * 60 * 60 * 1000;
   const tokenCache = new Map<string, InstagramContext | null>();
+  // Every "any post" campaign reads the same feed and the same comments, so
+  // each read happens once per pass and is shared, not repeated per campaign.
+  const readCache = new Map<string, Promise<unknown>>();
 
   for (const automation of automations) {
     const stat = await sweepCampaign({
       automation: automation,
       sinceMs: sinceMs,
       tokenCache: tokenCache,
+      readCache: readCache,
     }).catch(
       (error): SweepStat => ({
         campaign: automation.name,
@@ -120,6 +124,7 @@ async function sweepCampaign({
   automation,
   sinceMs,
   tokenCache,
+  readCache,
 }: {
   automation: {
     id: string;
@@ -142,7 +147,12 @@ async function sweepCampaign({
   };
   sinceMs: number;
   tokenCache: Map<string, InstagramContext | null>;
+  readCache: Map<string, Promise<unknown>>;
 }): Promise<SweepStat> {
+  const cached = <T>(key: string, read: () => Promise<T>): Promise<T> => {
+    if (!readCache.has(key)) readCache.set(key, read());
+    return readCache.get(key) as Promise<T>;
+  };
   const account = automation.instagramAccount;
   const stat: SweepStat = {
     campaign: automation.name,
@@ -178,10 +188,10 @@ async function sweepCampaign({
     mediaIds.push(...(await adMediaFor(automation.postId)));
   } else if (automation.matchAnyPost) {
     try {
-      const media = await getUserMedia({
-        context: accessToken,
-        limit: RECENT_MEDIA_LIMIT,
-      });
+      const context = accessToken;
+      const media = await cached(`media:${account.id}`, () =>
+        getUserMedia({ context, limit: RECENT_MEDIA_LIMIT })
+      );
       mediaIds.push(...media.map((m) => m.id));
     } catch (error) {
       stat.errors.push(`Media list: ${errMessage(error)}`);
@@ -194,11 +204,10 @@ async function sweepCampaign({
   for (const mediaId of mediaIds) {
     let comments: InstagramComment[];
     try {
-      comments = await getRecentMediaComments({
-        context: accessToken,
-        mediaId: mediaId,
-        sinceMs: sinceMs,
-      });
+      const context = accessToken;
+      comments = await cached(`comments:${account.id}:${mediaId}`, () =>
+        getRecentMediaComments({ context, mediaId, sinceMs })
+      );
     } catch (error) {
       stat.errors.push(`Comments ${mediaId}: ${errMessage(error)}`);
       continue;

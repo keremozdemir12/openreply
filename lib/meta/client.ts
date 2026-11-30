@@ -516,11 +516,20 @@ export async function getRecentMediaComments(
   let nextUrl: string | null = first.toString();
 
   while (nextUrl !== null && results.length < max) {
-    const response: Response = await fetch(nextUrl);
-    const page = await handleResponse<{
-      data: InstagramComment[];
-      paging?: { next?: string };
-    }>(response);
+    type Page = { data: InstagramComment[]; paging?: { next?: string } };
+    let page: Page;
+    try {
+      page = await handleResponse<Page>(await fetch(nextUrl));
+    } catch (error) {
+      // Meta intermittently answers a busy post's page with code 1 "Please
+      // reduce the amount of data you're asking for". Retry that page once,
+      // smaller, instead of skipping the post for this sweep.
+      if (!(error instanceof MetaApiError) || error.code !== 1 ||
+          !/reduce the amount of data/i.test(error.message)) throw error;
+      const smaller = new URL(nextUrl);
+      smaller.searchParams.set("limit", "10");
+      page = await handleResponse<Page>(await fetch(smaller.toString()));
+    }
     const data = page.data ?? [];
     results.push(...data);
 
