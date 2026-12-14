@@ -11,3 +11,16 @@ http
     res.end("ok");
   })
   .listen(port, () => console.log(`[DM Worker] Health server on :${port}`));
+
+// Render's free tier sleeps after 15 minutes without inbound traffic, and an
+// external pinger can silently stop (it did on 2026-12-12, leaving DMs unsent
+// for two days). Ping our own public URL as a fallback; Render sets
+// RENDER_EXTERNAL_URL for web services.
+const selfUrl = process.env.RENDER_EXTERNAL_URL;
+if (selfUrl) {
+  setInterval(() => {
+    fetch(selfUrl).catch((error) =>
+      console.warn(`[DM Worker] Self ping failed: ${error}`)
+    );
+  }, 10 * 60 * 1000);
+}
