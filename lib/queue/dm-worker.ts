@@ -108,6 +108,10 @@ const TAP_PROBE_LATE_DELAY_MS = 60 * 60 * 1000;
 const TAP_PROBE_THROTTLE_KEY = "tapprobe:throttled";
 const TAP_PROBE_THROTTLE_SECONDS = 30 * 60;
 
+// Opens the link message for someone who already got a link from this account.
+const RETURNING_GREETING =
+  "Tekrar hoş geldin! Bu sefer beklemek yok, linkin hazır.";
+
 export type ProbeChainCounts = { fresh: number; settled: number };
 
 export function nextTapProbeDelay(
@@ -869,17 +873,38 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
     // (opening DM → follow gate → link). Without an opening DM, we check follow
     // status at comment time: confirmed followers get the link now, everyone
     // else gets the "follow me first" prompt (re-verified on tap).
+    //
+    // Someone who already passed the gate once (any campaign on this account)
+    // skips it: they get the link right away, with a welcome-back line.
     let sendFollowPrompt = false;
+    let isReturning = false;
     if (automation.requireFollow && !useOpeningDm) {
-      const alreadyFollows = await getUserFollowStatus({
-        context: accessToken,
-        recipientId: commenterId,
-      });
-      sendFollowPrompt =
-        accessToken.provider === "ZERNIO"
-          ? alreadyFollows === false
-          : alreadyFollows !== true;
+      const earlierReveal = await prisma.dmLog
+        .findFirst({
+          where: {
+            instagramAccountId: automation.instagramAccountId,
+            commentId: `reveal:${commenterId}`,
+            status: "SENT",
+          },
+          select: { id: true },
+        })
+        // A failed lookup falls back to the normal follow prompt.
+        .catch(() => null);
+      isReturning = Boolean(earlierReveal);
+      if (!isReturning) {
+        const alreadyFollows = await getUserFollowStatus({
+          context: accessToken,
+          recipientId: commenterId,
+        });
+        sendFollowPrompt =
+          accessToken.provider === "ZERNIO"
+            ? alreadyFollows === false
+            : alreadyFollows !== true;
+      }
     }
+    const linkMessage = isReturning
+      ? `${RETURNING_GREETING}\n\n${automation.dmMessage}`
+      : automation.dmMessage;
 
     let claimed;
     try {
@@ -933,7 +958,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         // Try button template first; if Meta rejects it, fall back to inline links.
         const bodyText =
           renderMessageWithoutLink({
-            message: automation.dmMessage,
+            message: linkMessage,
             commenterName,
           }) || "Here's your link:";
         const buttons = buildLinkButtons(
@@ -962,7 +987,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
             formatError(buttonError)
           );
           const fallbackMessage = buildInlineLinkFallback(
-            automation.dmMessage,
+            linkMessage,
             commenterName,
             automation.trackedLinks,
             bodyText,
@@ -982,7 +1007,7 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
         }
       } else {
         const dmMessage = renderMessageWithTracking({
-          message: automation.dmMessage,
+          message: linkMessage,
           commenterName,
           trackedLinks: automation.trackedLinks,
           recipientToken: hashRecipientId(commenterId),
@@ -1011,6 +1036,35 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           errorMessage: null,
         },
       });
+      if (isReturning) {
+        // Record the link as revealed, so a tap probe (one still waiting from
+        // an earlier prompt, or one seeded on boot) does not send it again.
+        const commentRevealId = `reveal:${commenterId}`;
+        await prisma.dmLog
+          .upsert({
+            where: {
+              automationId_commentId: {
+                automationId: automation.id,
+                commentId: commentRevealId,
+              },
+            },
+            create: {
+              workspaceId: automation.workspaceId,
+              automationId: automation.id,
+              instagramAccountId: automation.instagramAccountId,
+              commenterId,
+              commenterName,
+              commentText: "(returning, link sent directly)",
+              commentId: commentRevealId,
+              status: "SENT",
+              dmSentAt: new Date(),
+            },
+            update: { status: "SENT", dmSentAt: new Date(), errorMessage: null },
+          })
+          .catch((logError) =>
+            console.log("[DM Worker] Failed to record direct reveal:", formatError(logError))
+          );
+      }
       if (sendFollowPrompt) {
         await scheduleTapProbe({
           accountConnectionId: automation.instagramAccountId,

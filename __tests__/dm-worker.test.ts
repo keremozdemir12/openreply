@@ -677,6 +677,94 @@ describe("DM Worker — Full Pipeline", () => {
     );
   });
 
+  describe("someone who already got a link from this account", () => {
+    const gated = {
+      ...mockAutomation,
+      requireFollow: true,
+      followPromptMessage: "Follow me first, then tap 👇",
+      followPromptButtonLabel: "I'm following ✅",
+      dmMessage: "Here is the offer: {link}",
+      linkButtonLabel: "Get offer",
+      trackedLinks: [
+        {
+          slug: "abc123",
+          label: "Primary campaign link",
+          destinationUrl: "https://example.com",
+        },
+      ],
+    };
+    const greeting = "Tekrar hoş geldin! Bu sefer beklemek yok, linkin hazır.";
+
+    beforeEach(() => {
+      mockGetUserFollowStatus.mockResolvedValue(null); // Standard Access
+      mockPrisma.automation.findMany.mockResolvedValue([gated]);
+      mockPrisma.dmLog.findFirst.mockImplementation(
+        async (args: { where?: { commentId?: string } } = {}) =>
+          args.where?.commentId === "reveal:commenter_999"
+            ? { id: "earlier_reveal" }
+            : null
+      );
+    });
+
+    it("gets the link right away instead of the follow prompt", async () => {
+      await getProcessor()(createMockJob());
+
+      expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+      expect(mockSendPrivateReplyWithLinkButton).toHaveBeenCalledTimes(1);
+      expect(mockSendPrivateReplyWithLinkButton).toHaveBeenCalledWith(
+        "decrypted_token",
+        "ig_456",
+        "comment_555",
+        `${greeting}\n\nHere is the offer:`,
+        [expect.objectContaining({ title: "Get offer" })]
+      );
+    });
+
+    it("is recorded as revealed and never probed, so the link is not sent twice", async () => {
+      await getProcessor()(createMockJob());
+
+      expect(mockPrisma.dmLog.upsert).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            automationId_commentId: {
+              automationId: "auto_789",
+              commentId: "reveal:commenter_999",
+            },
+          },
+          create: expect.objectContaining({ status: "SENT" }),
+        })
+      );
+      expect(mockQueueAdd).not.toHaveBeenCalled();
+    });
+
+    it("keeps the greeting when the button template is rejected", async () => {
+      mockSendPrivateReplyWithLinkButton.mockRejectedValue(
+        new MetaApiError(100, undefined, undefined, "Unsupported message template")
+      );
+      await getProcessor()(createMockJob());
+
+      expect(mockSendPrivateReply).toHaveBeenCalledWith(
+        "decrypted_token",
+        "ig_456",
+        "comment_555",
+        expect.stringMatching(/^Tekrar hoş geldin![\s\S]*\/r\/abc123/)
+      );
+    });
+
+    it("still gets the follow prompt when the earlier link cannot be looked up", async () => {
+      mockPrisma.dmLog.findFirst.mockImplementation(
+        async (args: { where?: { commentId?: string } } = {}) => {
+          if (args.where?.commentId?.startsWith("reveal:")) throw new Error("db down");
+          return null;
+        }
+      );
+      await getProcessor()(createMockJob());
+
+      expect(mockSendPrivateReplyWithButton).toHaveBeenCalledTimes(1);
+      expect(mockSendPrivateReplyWithLinkButton).not.toHaveBeenCalled();
+    });
+  });
+
   it("should send the opening DM first (routing to the follow check) when both opening DM and follow-gate are on", async () => {
     mockPrisma.automation.findMany.mockResolvedValue([
       {
