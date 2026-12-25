@@ -1555,6 +1555,48 @@ describe("Zernio worker routing", () => {
     expect(mockQueueAdd).not.toHaveBeenCalled();
   });
 
+  // The account ran on Meta until `connectedAt`, and its Meta token is kept.
+  const movedToZernio = (connectedAt: number) => ({
+    ...zernioGated,
+    instagramAccount: {
+      ...zernioGated.instagramAccount,
+      accessToken: "encrypted_token",
+      connectedAt: new Date(connectedAt),
+    },
+  });
+  const probeFrom = (probeStartedAt: number) =>
+    createMockPostbackJob({
+      instagramAccountId: "ig_456",
+      userId: "commenter_999",
+      payload: "followcheck:auto_789",
+      probe: true,
+      probeAttempt: 1,
+      probeStartedAt,
+    });
+
+  it("finishes a prompt sent before the move through Meta", async () => {
+    const now = Date.now();
+    mockPrisma.automation.findFirst.mockResolvedValue(movedToZernio(now));
+    const { fetchMock } = stubZernio(false);
+
+    await getProcessor()(probeFrom(now - 60_000));
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
+    expect(mockSendDirectMessage.mock.calls[0][0]).toBe("decrypted_token");
+  });
+
+  it("does not probe a prompt sent after the move", async () => {
+    const now = Date.now();
+    mockPrisma.automation.findFirst.mockResolvedValue(movedToZernio(now - 60_000));
+    const { fetchMock } = stubZernio(false);
+
+    await getProcessor()(probeFrom(now));
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+  });
+
   it("asks a keyword DM sender with unknown follow status to follow first", async () => {
     mockPrisma.automation.findMany.mockResolvedValue([
       { ...zernioGated, dmTriggerEnabled: true },

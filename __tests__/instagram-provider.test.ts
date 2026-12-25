@@ -289,7 +289,8 @@ it("recognizes Reels only from an explicit Instagram Reel permalink", async () =
       },
     ],
   });
-  const media = await getUserMedia({ context });
+  const media = await getUserMedia({ context, limit: 500 });
+  expect(String(fetchMock.mock.calls.at(-1)?.[0])).toContain("/posts?limit=100");
   expect(media[0]).toMatchObject({
     id: "reel",
     media_product_type: "REELS",

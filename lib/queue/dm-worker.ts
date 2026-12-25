@@ -218,7 +218,9 @@ export async function seedTapProbes(): Promise<number> {
       instagramAccountId: true,
       commenterId: true,
       createdAt: true,
-      instagramAccount: { select: { instagramId: true } },
+      instagramAccount: {
+        select: { instagramId: true, provider: true, accessToken: true, connectedAt: true },
+      },
     },
   });
   // A chain that survived the restart is still queued; seeding beside it would
@@ -236,6 +238,11 @@ export async function seedTapProbes(): Promise<number> {
   );
   let seeded = 0;
   for (const prompt of prompts) {
+    if (
+      prompt.instagramAccount.provider === "ZERNIO" &&
+      !sentBeforeSwitch(prompt.instagramAccount, prompt.createdAt.getTime())
+    )
+      continue;
     if (chained.has(`followcheck:${prompt.automationId}|${prompt.commenterId}`)) continue;
     const revealed = await prisma.dmLog.findUnique({
       where: {
@@ -260,6 +267,24 @@ export async function seedTapProbes(): Promise<number> {
     seeded++;
   }
   return seeded;
+}
+
+/**
+ * Whether a prompt went out through Meta on an account that has since moved to
+ * Zernio. Taps on those older buttons may never reach Zernio, so they are still
+ * probed, with the Meta token the move leaves in place. The move sets
+ * `connectedAt`.
+ */
+function sentBeforeSwitch(
+  account: { provider: string; accessToken: string; connectedAt: Date },
+  promptedAt: number | undefined
+): boolean {
+  return (
+    account.provider === "ZERNIO" &&
+    Boolean(account.accessToken) &&
+    promptedAt !== undefined &&
+    promptedAt < account.connectedAt.getTime()
+  );
 }
 
 export async function scheduleTapProbe(
@@ -1225,8 +1250,12 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
 
   // Probes stand in for the tap webhooks Meta does not send us, and they skip
   // the follow check. Zernio delivers real taps, so a probe there would only
-  // hand the link to someone who tapped without following.
-  if (probe && automation.instagramAccount.provider === "ZERNIO") return;
+  // hand the link to someone who tapped without following. Prompts sent before
+  // the account moved to Zernio are the exception: they finish on Meta.
+  const viaMeta = Boolean(
+    probe && sentBeforeSwitch(automation.instagramAccount, job.data.probeStartedAt)
+  );
+  if (probe && automation.instagramAccount.provider === "ZERNIO" && !viaMeta) return;
 
   // Duplicate sends are enabled: every button tap re-sends the reveal
   // instead of only firing once per person.
@@ -1270,7 +1299,9 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   let accessToken: InstagramContext;
   try {
     accessToken = await createInstagramContext(
-      automation.instagramAccount,
+      viaMeta
+        ? { ...automation.instagramAccount, provider: "META" }
+        : automation.instagramAccount,
       `${job.id}:${automation.id}`,
     );
   } catch {

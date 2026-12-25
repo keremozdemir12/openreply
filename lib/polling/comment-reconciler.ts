@@ -49,6 +49,12 @@ const LOOKBACK_HOURS = Number(process.env.COMMENT_POLL_LOOKBACK_HOURS ?? 168);
 const MAX_NEW_PER_SWEEP = Number(process.env.COMMENT_POLL_MAX_PER_SWEEP ?? 30);
 // For "any post" campaigns, how many recent posts to scan.
 const RECENT_MEDIA_LIMIT = 30;
+// Zernio pushes every comment as it arrives and allows 60 requests a minute on
+// its free tier, which sending shares. Its campaigns are therefore only
+// double-checked now and then, a few per pass, longest-waiting first.
+const ZERNIO_SWEEP_EVERY_MS = 15 * 60_000;
+const ZERNIO_CAMPAIGNS_PER_PASS = 3;
+const zernioSweptAt = new Map<string, number>();
 
 interface SweepStat {
   campaign: string;
@@ -100,7 +106,22 @@ export async function reconcileComments(): Promise<void> {
   // each read happens once per pass and is shared, not repeated per campaign.
   const readCache = new Map<string, Promise<unknown>>();
 
-  for (const automation of automations) {
+  const now = Date.now();
+  const lastSwept = (a: { id: string }) => zernioSweptAt.get(a.id) ?? 0;
+  const dueOnZernio = automations
+    .filter(
+      (a) =>
+        a.instagramAccount.provider === "ZERNIO" &&
+        now - lastSwept(a) >= ZERNIO_SWEEP_EVERY_MS
+    )
+    .sort((a, b) => lastSwept(a) - lastSwept(b))
+    .slice(0, ZERNIO_CAMPAIGNS_PER_PASS);
+  for (const a of dueOnZernio) zernioSweptAt.set(a.id, now);
+
+  for (const automation of [
+    ...automations.filter((a) => a.instagramAccount.provider !== "ZERNIO"),
+    ...dueOnZernio,
+  ]) {
     const stat = await sweepCampaign({
       automation: automation,
       sinceMs: sinceMs,

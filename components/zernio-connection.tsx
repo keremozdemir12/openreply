@@ -6,6 +6,7 @@ import { useI18n } from "@/lib/i18n/provider";
 import { useCallback, useEffect, useState } from 'react';
 import Image from 'next/image';
 import { zernioLink } from '@/lib/zernio-links';
+import { ZernioSwitch } from '@/components/zernio-switch';
 
 type ConnectionData = {
   configured: boolean; profileId?: string | null; webhookReady?: boolean;
@@ -81,6 +82,7 @@ export function ZernioConnection({ canManage }: { canManage: boolean }) {
           </div>}
           <button disabled={busy} onClick={() => { if (confirm(t("Remove the Zernio key and this OpenReply webhook? Disconnect its Instagram accounts from OpenReply first."))) void act({ method: 'DELETE' }); }} className="text-xs underline underline-offset-4 disabled:opacity-50">{t("Remove Zernio connection")}</button>
         </div>}
+        <ZernioSwitch />
       </>}
     </section>
   );

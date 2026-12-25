@@ -136,3 +136,32 @@ describe("comment polling does not recreate unsafe sends", () => {
     },
   );
 });
+
+it("double-checks Zernio campaigns a few at a time, longest-waiting first", async () => {
+  vi.useFakeTimers();
+  mockPrisma.$queryRaw.mockResolvedValue([]);
+  mockPrisma.dmLog.findMany.mockResolvedValue([]);
+  readComments.mockReset().mockResolvedValue([]);
+  const campaign = (provider: string, n: number) => ({
+    id: `${provider}-${n}`, name: "Campaign", workspaceId: "workspace",
+    postId: `${provider}-post-${n}`, keywords: ["AI"], publicReplyEnabled: true,
+    instagramAccount: { id: provider, instagramId: "owner", provider, accessToken: "" },
+  });
+  mockPrisma.automation.findMany.mockResolvedValue([
+    campaign("META", 0),
+    ...[0, 1, 2, 3, 4].map((n) => campaign("ZERNIO", n)),
+  ]);
+  const pass = async () => {
+    readComments.mockClear();
+    await reconcileComments();
+    vi.advanceTimersByTime(60_000);
+    return readComments.mock.calls.map(([{ mediaId }]) => mediaId);
+  };
+
+  expect(await pass()).toEqual(["META-post-0", "ZERNIO-post-0", "ZERNIO-post-1", "ZERNIO-post-2"]);
+  expect(await pass()).toEqual(["META-post-0", "ZERNIO-post-3", "ZERNIO-post-4"]);
+  expect(await pass()).toEqual(["META-post-0"]);
+  vi.advanceTimersByTime(15 * 60_000);
+  expect(await pass()).toHaveLength(4);
+  vi.useRealTimers();
+});

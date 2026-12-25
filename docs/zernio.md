@@ -23,7 +23,17 @@ You do **not** need the direct Meta environment variables (`INSTAGRAM_APP_ID`, `
 5. Create your campaign **in OpenReply**. Do not create a matching automation in Zernio, which could send duplicate replies.
 6. Comment a test keyword from a different Instagram account. Confirm the private reply arrives and appears as sent in OpenReply’s DM Logs.
 
-There is one saved Zernio connection and selected profile per workspace. Existing direct Meta accounts stay direct Meta; this integration does not migrate providers. An account already connected elsewhere or through the other provider cannot be silently imported over that connection.
+There is one saved Zernio connection and selected profile per workspace. Existing direct Meta accounts stay direct Meta until you move them (see below). An account already connected elsewhere or through the other provider cannot be silently imported over that connection.
+
+## Move a direct Meta account
+
+An account that already runs on your own Meta app can move to Zernio without recreating its campaigns, links, or logs.
+
+1. In the Zernio connection section, choose **Connect another Instagram account** and authorize the same Instagram account. Nothing changes in OpenReply yet; its Zernio events are ignored until the move.
+2. Under **Move an account**, choose **Check before moving**. It only reads: every active campaign's post must be listed by Zernio, and recently answered comments must carry the same comment and commenter ids. The move is refused otherwise.
+3. Choose **Move to Zernio**. Follow prompts sent before the move are still finished through Meta for up to 72 hours.
+
+**Move back to Meta** undoes it at any time, even while Zernio is unavailable, as long as Meta still accepts the saved login. An account first connected through Zernio has no Meta login and cannot move back.
 
 ## Feature availability
 
@@ -31,11 +41,12 @@ There is one saved Zernio connection and selected profile per workspace. Existin
 | --- | --- |
 | Campaigns, keywords, public replies, private replies, DM buttons | Run through OpenReply, with API calls sent through Zernio. Platform constraints still apply. |
 | Incoming comments, DMs, and follow-gate postbacks | Delivered through OpenReply’s signed Zernio webhook subscription and processed by its campaign queue. |
-| Post picker | Shows the **latest 25 posts**. Older posts are not available through this picker. |
+| Post picker | Shows the **latest 100 posts**. Older posts are not available through this picker. |
 | Post reporting and analytics | Require Zernio’s **analytics add-on** and synced data. Missing data is not evidence of zero activity. |
 | Follower count snapshots | Can be **up to 24 hours old**. They are reporting snapshots, not live follower checks. |
 | Follow gate | Uses follower status when available. A commenter or DM sender whose status is unknown gets the follow prompt first; after they tap its button the status is checked again, and only a status that is still unknown lets the link through. |
 | Inbox | Opening conversations and sending replies are supported. A preview is omitted when the API does not provide message direction; this does not mean the thread is empty. |
+| Missed-comment sweep | Each campaign is double-checked about every 15 minutes instead of on every pass, to stay within Zernio's request limit. |
 | Token refresh | Zernio handles its platform credentials. OpenReply’s direct Meta token refresh does not run on Zernio accounts. |
 
 ## Operations and troubleshooting
@@ -46,7 +57,7 @@ If connection setup fails, check that the API key is unrestricted, read/write, a
 
 If you change your public deployment URL, update `NEXTAUTH_URL` on both processes and reconfigure the Zernio connection so its webhook targets the new URL. Check delivery again before relying on campaigns.
 
-Disconnecting an account from OpenReply does **not** delete it from Zernio. Manage the upstream account in Zernio separately. There is no automatic migration between Zernio and direct Meta.
+Disconnecting an account from OpenReply does **not** delete it from Zernio. Manage the upstream account in Zernio separately. Accounts change provider only through **Move an account** in Settings.
 
 Sponsorship appears only in OpenReply’s project and interface surfaces. OpenReply does not append Zernio branding or promotional text to customer messages.
 

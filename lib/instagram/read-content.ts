@@ -85,7 +85,8 @@ export async function getUserMedia({
     }[];
   }>({
     apiKey: context.apiKey,
-    path: `/accounts/${encodeURIComponent(context.accountId)}/posts`,
+    // Zernio returns 25 by default and rejects anything above 100.
+    path: `/accounts/${encodeURIComponent(context.accountId)}/posts?limit=${Math.min(limit, 100)}`,
   });
   return result.posts.slice(0, limit).map((p) => ({
     id: p.id,
