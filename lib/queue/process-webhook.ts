@@ -6,6 +6,27 @@ import { Prisma, type InstagramProvider } from '@/app/generated/prisma/client';
 const OPENING_DM_READ_FALLBACK_DELAY_MS = 5 * 60 * 1000;
 type InstagramPayload = Parameters<typeof parseCommentEvents>[0];
 
+/**
+ * The event as it is kept in the log: private message texts are left out.
+ * Nothing reads them there, and most have nothing to do with a campaign.
+ */
+function withoutMessageTexts(payload: InstagramPayload) {
+  return {
+    ...payload,
+    entry: payload.entry.map((entry) => entry.messaging
+      ? {
+          ...entry,
+          messaging: entry.messaging.map((event) => {
+            if (!event.message) return event;
+            const message = { ...event.message };
+            delete message.text;
+            return { ...event, message };
+          }),
+        }
+      : entry),
+  };
+}
+
 export async function processInstagramWebhook({ payload: incoming, provider, workspaceId }: {
   payload: InstagramPayload; provider: InstagramProvider; workspaceId?: string;
 }) {
@@ -24,7 +45,7 @@ export async function processInstagramWebhook({ payload: incoming, provider, wor
         typeof payload === "object" && payload && "object" in payload
           ? String(payload.object)
           : null,
-      payload: payload as unknown as Prisma.InputJsonValue,
+      payload: withoutMessageTexts(payload) as unknown as Prisma.InputJsonValue,
       ...(workspaceId ? { workspaceId } : {}),
       status: "PENDING",
     },
@@ -96,9 +117,17 @@ export async function processInstagramWebhook({ payload: incoming, provider, wor
       payload as Parameters<typeof parseMessageEvents>[0]
     );
 
+    // Without a campaign that answers DMs, the text never enters the queue.
+    const answersDMs = messageEvents.length
+      ? new Set((await prisma.automation.findMany({
+          where: { isActive: true, dmTriggerEnabled: true, instagramAccountId: { in: accounts.map(a => a.id) } },
+          select: { instagramAccountId: true },
+        })).map(a => a.instagramAccountId))
+      : new Set<string>();
+
     for (const event of messageEvents) {
       const account = accountMap.get(event.instagramAccountId);
-      if (!account) continue;
+      if (!account || !answersDMs.has(account.id)) continue;
 
       await queue.add(
         MESSAGE_JOB_NAME,

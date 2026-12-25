@@ -35,6 +35,8 @@ An account that already runs on your own Meta app can move to Zernio without rec
 
 **Move back to Meta** undoes it at any time, even while Zernio is unavailable, as long as Meta still accepts the saved login. An account first connected through Zernio has no Meta login and cannot move back.
 
+Zernio copies an account's existing DM history when it is connected. To keep message contents out of Zernio, turn on **Content retention: none** in Zernio's settings first; it covers new data only. OpenReply logs incoming DM events without their text.
+
 ## Feature availability
 
 | Feature | Zernio behavior |
