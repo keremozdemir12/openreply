@@ -1248,6 +1248,25 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
       return;
   }
 
+  // A re-check waits up to a minute. If the person followed and tapped again
+  // meanwhile, that newer tap already delivered, so this one is obsolete.
+  if (job.data.followRecheck) {
+    const reveal = await prisma.dmLog.findUnique({
+      where: {
+        automationId_commentId: {
+          automationId: automation.id,
+          commentId: dedupeId,
+        },
+      },
+      select: { status: true, dmDeliveryUnconfirmed: true, updatedAt: true },
+    });
+    if (
+      (reveal?.status === "SENT" || reveal?.dmDeliveryUnconfirmed) &&
+      reveal.updatedAt.getTime() >= job.timestamp
+    )
+      return;
+  }
+
   let accessToken: InstagramContext;
   try {
     accessToken = await createInstagramContext(

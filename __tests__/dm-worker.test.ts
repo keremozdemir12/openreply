@@ -190,6 +190,7 @@ function getProcessor(): (job: {
   data: typeof mockJobData | Record<string, unknown>;
   id: string;
   attemptsMade: number;
+  timestamp?: number;
 }) => Promise<void> {
   createDMWorker();
   return (global as Record<string, unknown>).__dmWorkerProcessor as (job: {
@@ -197,6 +198,7 @@ function getProcessor(): (job: {
     data: typeof mockJobData | Record<string, unknown>;
     id: string;
     attemptsMade: number;
+    timestamp?: number;
   }) => Promise<void>;
 }
 
@@ -1811,6 +1813,39 @@ describe("DM Worker — follow-gate re-check", () => {
       expect.objectContaining({ followRecheck: true, userId: "commenter_999" }),
       expect.objectContaining({ delay: expect.any(Number) })
     );
+  });
+
+  // Someone followed and tapped again while the first tap's re-check was
+  // waiting: the newer tap already sent the link.
+  async function recheckAfterReveal(revealedAt: number) {
+    mockPrisma.automation.findFirst.mockResolvedValue(gated);
+    mockGetUserFollowStatus.mockResolvedValue(true);
+    mockPrisma.dmLog.findUnique.mockResolvedValue({
+      status: "SENT",
+      dmDeliveryUnconfirmed: false,
+      updatedAt: new Date(revealedAt),
+    });
+    await getProcessor()({
+      ...createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "followcheck:auto_789",
+        followRecheck: true,
+        followRecheckAttempt: 1,
+      }),
+      timestamp: 1_000_000,
+    });
+  }
+
+  it("does not send the link again when a newer tap delivered it during the wait", async () => {
+    await recheckAfterReveal(1_005_000);
+    expect(mockSendDirectMessage).not.toHaveBeenCalled();
+    expect(mockSendDirectMessageWithButton).not.toHaveBeenCalled();
+  });
+
+  it("still delivers a re-check when the last link went out before the tap", async () => {
+    await recheckAfterReveal(900_000);
+    expect(mockSendDirectMessage).toHaveBeenCalledTimes(1);
   });
 
   it("prompts and records the rejection when the last re-check still finds no follow", async () => {
