@@ -896,10 +896,9 @@ async function processComment(job: Job<ProcessCommentJob>): Promise<void> {
           context: accessToken,
           recipientId: commenterId,
         });
-        sendFollowPrompt =
-          accessToken.provider === "ZERNIO"
-            ? alreadyFollows === false
-            : alreadyFollows !== true;
+        // Unknown (null) prompts on both providers: Instagram reports nothing
+        // for people who never messaged the account, which is most commenters.
+        sendFollowPrompt = alreadyFollows !== true;
       }
     }
     const linkMessage = isReturning
@@ -1223,6 +1222,11 @@ async function processPostback(job: Job<ProcessPostbackJob>): Promise<void> {
   ) {
     return;
   }
+
+  // Probes stand in for the tap webhooks Meta does not send us, and they skip
+  // the follow check. Zernio delivers real taps, so a probe there would only
+  // hand the link to someone who tapped without following.
+  if (probe && automation.instagramAccount.provider === "ZERNIO") return;
 
   // Duplicate sends are enabled: every button tap re-sends the reveal
   // instead of only firing once per person.
@@ -1725,10 +1729,7 @@ async function processMessage(job: Job<ProcessMessageJob>): Promise<void> {
         context: accessToken,
         recipientId: senderId,
       });
-      sendFollowPrompt =
-        accessToken.provider === "ZERNIO"
-          ? follows === false
-          : follows !== true;
+      sendFollowPrompt = follows !== true;
     }
 
     const usage = await reserveWorkspaceDMSend(automation.workspaceId);

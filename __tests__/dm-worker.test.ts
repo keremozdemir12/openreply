@@ -1442,56 +1442,137 @@ describe("DM Worker — DM keyword trigger", () => {
 });
 
 describe("Zernio worker routing", () => {
-  it("fails open on unknown follow status and sends once through the selected provider", async () => {
+  const zernioGated = {
+    ...mockAutomation,
+    requireFollow: true,
+    instagramAccount: {
+      ...mockAutomation.instagramAccount,
+      provider: "ZERNIO",
+      workspaceId: "workspace_123",
+      zernioAccountId: "zernio_selected",
+      accessToken: "",
+    },
+  };
+
+  // Answers follow lookups with `isFollower` and every send with an id.
+  function stubZernio(isFollower: boolean | null) {
+    const fetchMock = vi.fn(
+      async (_url: string, init: { method: string; body?: string }) =>
+        new Response(
+          JSON.stringify(
+            init.method === "GET" ? { isFollower } : { messageId: "sent" }
+          )
+        )
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const sends = () =>
+      fetchMock.mock.calls
+        .filter(([, init]) => init.method === "POST")
+        .map(([url, init]) => ({ url, body: JSON.parse(init.body as string) }));
+    return { fetchMock, sends };
+  }
+
+  beforeEach(() => {
     mockPrisma.zernioConnection.findUnique.mockResolvedValue({
       apiKey: "encrypted_key",
     });
-    mockPrisma.automation.findMany.mockResolvedValue([
-      {
-        ...mockAutomation,
-        requireFollow: true,
-        instagramAccount: {
-          ...mockAutomation.instagramAccount,
-          provider: "ZERNIO",
-          workspaceId: "workspace_123",
-          zernioAccountId: "zernio_selected",
-          accessToken: "",
-        },
-      },
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("asks a commenter with unknown follow status to follow first, through the selected provider", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([zernioGated]);
+    const { sends } = stubZernio(null);
+
+    await getProcessor()(createMockJob());
+
+    expect(sends()).toHaveLength(1);
+    expect(sends()[0].url).toContain(
+      "/inbox/comments/media_101/comment_555/private-reply"
+    );
+    expect(sends()[0].body.accountId).toBe("zernio_selected");
+    expect(sends()[0].body.buttons).toEqual([
+      expect.objectContaining({
+        type: "postback",
+        payload: "followcheck:auto_789",
+      }),
     ]);
-    const fetchMock = vi
-      .fn()
-      .mockResolvedValueOnce(
-        new Response(
-          JSON.stringify({
-            isFollower: null,
-            unavailableReason: "consent_required",
-          })
-        )
-      )
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ messageId: "sent" }))
-      );
-    vi.stubGlobal("fetch", fetchMock);
-    try {
-      await getProcessor()(createMockJob());
-      expect(fetchMock).toHaveBeenCalledTimes(2);
-      expect(fetchMock.mock.calls[1][0]).toContain(
-        "/inbox/comments/media_101/comment_555/private-reply"
-      );
-      expect(JSON.parse(fetchMock.mock.calls[1][1].body).accountId).toBe(
-        "zernio_selected"
-      );
-      expect(mockSendPrivateReply).not.toHaveBeenCalled();
-      expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
-      expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
-        expect.objectContaining({
-          data: expect.objectContaining({ status: "SENT" }),
-        })
-      );
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    expect(mockSendPrivateReply).not.toHaveBeenCalled();
+    expect(mockSendPrivateReplyWithButton).not.toHaveBeenCalled();
+    expect(mockPrisma.dmLog.update).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ status: "SENT" }),
+      })
+    );
+  });
+
+  it("sends a confirmed follower the link without the follow prompt", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([zernioGated]);
+    const { sends } = stubZernio(true);
+
+    await getProcessor()(createMockJob());
+
+    expect(sends()).toHaveLength(1);
+    expect(JSON.stringify(sends()[0].body)).not.toContain("followcheck:");
+  });
+
+  it("delivers the link on a tap once the follow is confirmed", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(zernioGated);
+    const { sends } = stubZernio(true);
+
+    await getProcessor()(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "followcheck:auto_789",
+        mid: "tap",
+      })
+    );
+
+    expect(sends()).toHaveLength(1);
+    expect(JSON.stringify(sends()[0].body)).not.toContain("followcheck:");
+  });
+
+  it("drops a tap probe, which would skip the follow check", async () => {
+    mockPrisma.automation.findFirst.mockResolvedValue(zernioGated);
+    const { fetchMock } = stubZernio(false);
+
+    await getProcessor()(
+      createMockPostbackJob({
+        instagramAccountId: "ig_456",
+        userId: "commenter_999",
+        payload: "followcheck:auto_789",
+        probe: true,
+        probeAttempt: 1,
+        probeStartedAt: Date.now(),
+      })
+    );
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(mockQueueAdd).not.toHaveBeenCalled();
+  });
+
+  it("asks a keyword DM sender with unknown follow status to follow first", async () => {
+    mockPrisma.automation.findMany.mockResolvedValue([
+      { ...zernioGated, dmTriggerEnabled: true },
+    ]);
+    const { sends } = stubZernio(null);
+
+    await getProcessor()({
+      name: "process-message",
+      data: {
+        instagramAccountId: "ig_456",
+        senderId: "commenter_999",
+        messageText: "link",
+        messageId: "mid_1",
+      },
+      id: "message_job_001",
+      attemptsMade: 0,
+    });
+
+    expect(sends()).toHaveLength(1);
+    expect(JSON.stringify(sends()[0].body)).toContain("followcheck:auto_789");
   });
 });
 
